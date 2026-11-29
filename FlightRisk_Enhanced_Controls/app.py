@@ -3,7 +3,8 @@ Run with: streamlit run app.py
 """
 from __future__ import annotations
 
-from datetime import date, time, timedelta
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from html import escape
 
 import streamlit as st
@@ -14,6 +15,7 @@ from inference import (load_bundle, airport_details, airport_label, load_live_we
 from map_visual import route_map_html
 from explanations import condition_explanations, holiday_name_on
 from presentation import traveller_planning_times
+from scheduled_flights import fetch_verified_flights, ScheduleError
 
 st.set_page_config(page_title='FlightRisk | Know before you go', page_icon='✈',
                    layout='wide', initial_sidebar_state='collapsed')
@@ -110,59 +112,112 @@ html,body,[data-testid="stApp"],.stApp{background:#081321!important;color:#edf7f
 
 meta, routes, model, arrival_model = load_bundle()
 
+# Only real provider records can be selected. Existing trained historical routes
+# are used exclusively to decide which verified flights the ML model supports.
+allowed_routes=set(map(tuple,routes[['airline','origin','dest']].itertuples(index=False,name=None)))
+airport_catalog=meta['origin_airport_metadata']
+
+def _secret(name):
+    import os
+    value=os.environ.get(name,'')
+    if value:
+        return value
+    try:
+        return st.secrets.get(name,'')
+    except (FileNotFoundError,KeyError,AttributeError):
+        return ''
+
+@st.cache_data(ttl=600,show_spinner=False)
+def _schedule_search(airport,flight_date,search_side):
+    return fetch_verified_flights(airport,flight_date,allowed_routes,airport_catalog,
+                                 airlabs_key=_secret('AIRLABS_API_KEY'),
+                                 aviationstack_key=_secret('AVIATIONSTACK_API_KEY'),search_side=search_side)
+
 st.markdown('''<div class="nav"><div class="brand"><span class="brand-mark">✈</span> FlightRisk<span class="accent">.</span></div>
 <div class="tag"><span class="tagdot"></span>TRAVEL PLANNER</div></div>
-<div class="hero-eyebrow">Travel with more confidence</div>
-<h1 class="hero-heading">Know your flight.<br><span class="mint">Plan your journey.</span></h1>
-<p class="hero-sub">Simple travel advice: when to be at the airport, or when to collect someone at arrivals.</p>''',unsafe_allow_html=True)
+<div class="hero-eyebrow">Better travel planning</div>
+<h1 class="hero-heading">Choose your flight.<br><span class="mint">Plan your journey.</span></h1>
+<p class="hero-sub">Select a real scheduled flight to see your recommended airport or pickup time.</p>''',unsafe_allow_html=True)
 
 left, right = st.columns([.95,1.45],gap='large')
+selected=None
 with left:
     with st.container(border=True):
-        st.markdown('<div class="panelhead">Plan a flight</div><div class="panelsub">Choose a route and departure time. We’ll suggest when to arrive at the airport.</div>',unsafe_allow_html=True)
-        journey = st.radio('I want to…',options=['Check my flight','Pick someone up'],horizontal=True,key='journey')
-        airlines=sorted(routes['airline'].unique())
-        default_airline='Delta Air Lines' if 'Delta Air Lines' in airlines else airlines[0]
-        airline=st.selectbox('Airline',options=airlines,index=airlines.index(default_airline),key='airline')
-        r1=routes.loc[routes['airline']==airline]
-        origin_codes=sorted(r1['origin'].unique(),key=lambda c:airport_label(c,meta))
-        default_origin='ATL' if 'ATL' in origin_codes else origin_codes[0]
-        origin=st.selectbox('Departure airport',origin_codes,index=origin_codes.index(default_origin),
-                            format_func=lambda c:airport_label(c,meta),key='origin')
-        r2=r1.loc[r1['origin']==origin]
-        dest_codes=sorted(r2['dest'].unique(),key=lambda c:airport_label(c,meta))
-        default_dest='MCO' if 'MCO' in dest_codes else dest_codes[0]
-        dest=st.selectbox('Arrival airport',dest_codes,index=dest_codes.index(default_dest),
-                          format_func=lambda c:airport_label(c,meta),key='dest')
-        a,b=st.columns(2,gap='small')
-        with a:
-            travel_date=st.date_input('Travel date',value=date.today()+timedelta(days=1),
-                min_value=date(2000,1,1),max_value=date(2100,12,31),
-                format='DD/MM/YYYY',key='travel_date')
-        with b:
-            departure_time=st.time_input('Scheduled departure',value=time(14,0),
-                step=timedelta(minutes=15),key='departure_time')
-        check=st.button('Get my travel plan  →',type='primary',use_container_width=True)
-        st.markdown('<div class="small-note">Planning guidance, not live flight tracking. Always check the airline’s schedule and airport instructions.</div>',unsafe_allow_html=True)
+        st.markdown('<div class="panelhead">Find your flight</div><div class="panelsub">Only flights found in an actual timetable are available.</div>',unsafe_allow_html=True)
+        journey=st.radio('I want to…',options=['Check my flight','Pick someone up'],horizontal=True,key='journey')
+        search_side='arrival' if journey=='Pick someone up' else 'departure'
+        airport_codes=sorted(set(routes['dest' if search_side=='arrival' else 'origin']),
+                             key=lambda c:airport_label(c,meta))
+        default_airport='ATL' if 'ATL' in airport_codes else airport_codes[0]
+        search_airport=st.selectbox('Arrival airport' if search_side=='arrival' else 'Departure airport',
+                                    airport_codes,index=airport_codes.index(default_airport),
+                                    format_func=lambda c:airport_label(c,meta),key='search_airport')
+        # A schedule provider verifies the existence of a flight; users cannot
+        # choose arbitrarily distant dates unsupported by available timetables.
+        today=datetime.now(ZoneInfo(airport_details(search_airport,meta)['timezone'])).date()
+        # Free schedules: only a short live window. Offer future dates only when
+        # a long-range provider is configured, so unsupported choices are not misleading.
+        has_paid_schedules=bool(_secret('AVIATIONSTACK_API_KEY'))
+        max_day=today+timedelta(days=365) if has_paid_schedules else today+timedelta(days=1)
+        search_day=st.date_input('Travel date',value=today,min_value=today,
+                                 max_value=max_day,format='DD/MM/YYYY',key='search_day')
+        if has_paid_schedules:
+            st.caption('Choose a published flight from the selected date. Schedule availability varies by airport.')
+        else:
+            st.caption('AirLabs shows published flights in the next 10 hours, including early next-day flights. No invented flights.')
+        if st.button('Find scheduled flights',use_container_width=True):
+            try:
+                with st.spinner('Checking published flight schedules…'):
+                    found,provider_note=_schedule_search(search_airport,search_day,search_side)
+                st.session_state['schedule_search']=(search_airport,search_day,search_side,found,provider_note)
+                if not found:
+                    st.info('No matching flights found in the live schedule window. Try a busy US airport such as Atlanta, New York JFK or Los Angeles, or check again later.')
+            except (ScheduleError,Exception) as e:
+                st.session_state.pop('schedule_search',None)
+                if isinstance(e,ScheduleError):
+                    st.warning(str(e))
+                else:
+                    st.error('The flight schedule service could not be reached. No flights have been invented.')
+        state=st.session_state.get('schedule_search')
+        if state and state[0:3]==(search_airport,search_day,search_side) and state[3]:
+            found=state[3]
+            cities={c:airport_details(c,meta)['city'] for c in set(f.dest for f in found)}
+            selected=st.selectbox('Select your actual scheduled flight',found,
+                                  format_func=lambda f:f.label(cities),key='scheduled_flight')
+            st.caption(f'Schedule source: {state[4]}. Scheduled times may change.')
+        check=st.button('Get my travel plan  →',type='primary',use_container_width=True,
+                        disabled=selected is None)
+        st.markdown('<div class="small-note">Please verify current flight status with your airline before travelling.</div>',unsafe_allow_html=True)
 
 with right:
-    components.html(route_map_html(origin,dest,meta),height=479,scrolling=False)
-    o=airport_details(origin,meta);d=airport_details(dest,meta)
-    st.markdown(f'''<div class="routebar"><div><div class="iata">{escape(origin)}</div><div class="city">{escape(o['city'])}</div></div>
-        <div class="arrow">✈</div><div class="right"><div class="iata">{escape(dest)}</div><div class="city">{escape(d['city'])}</div></div></div>''',unsafe_allow_html=True)
+    if selected is not None:
+        origin,dest=selected.origin,selected.dest
+        components.html(route_map_html(origin,dest,meta),height=479,scrolling=False)
+        o=airport_details(origin,meta);d=airport_details(dest,meta)
+        st.markdown(f'''<div class="routebar"><div><div class="iata">{escape(origin)}</div><div class="city">{escape(o['city'])}</div></div>
+            <div class="arrow">✈</div><div class="right"><div class="iata">{escape(dest)}</div><div class="city">{escape(d['city'])}</div></div></div>''',unsafe_allow_html=True)
+    else:
+        st.markdown('''<div style="background:#0d2031;border:1px solid #284154;min-height:340px;border-radius:18px;display:flex;align-items:center;justify-content:center;text-align:center;padding:35px;color:#a8bdc9;line-height:1.8">
+        <div>✈<br><b style="color:#effbfc">Your route will appear here</b><br>First select a flight from a verified schedule.</div></div>''',unsafe_allow_html=True)
 
-query=(journey,airline,origin,dest,travel_date.isoformat(),departure_time.isoformat())
-if check:
+if selected is not None:
+    airline,origin,dest=selected.airline,selected.origin,selected.dest
+    travel_date=selected.departure.date()
+    departure_time=selected.departure.time().replace(tzinfo=None)
+    query=(journey,selected.number,airline,origin,dest,selected.departure.isoformat(),selected.arrival.isoformat())
+else:
+    query=None
+
+if check and selected is not None:
     try:
-        ref=route_entry(routes,airline,origin,dest)
-        dep_dt, arr_dt=scheduled_times(travel_date,departure_time,
-            float(ref['sched_elapsed_time']),origin,dest,meta)
-        with st.spinner('Estimating arrival…'):
-            weather,wx_note=load_live_weather(origin,dest,dep_dt,arr_dt)
-            result=predict_flight(airline,origin,dest,travel_date,departure_time,weather=weather)
+        duration=(selected.arrival.astimezone(timezone.utc)-selected.departure.astimezone(timezone.utc)).total_seconds()/60
+        with st.spinner('Calculating your travel plan…'):
+            weather,wx_note=load_live_weather(origin,dest,selected.departure,selected.arrival)
+            result=predict_flight(airline,origin,dest,travel_date,departure_time,weather=weather,
+                                  sched_elapsed_override=duration,scheduled_arrival_override=selected.arrival)
         st.session_state['result']=(query,result,wx_note,weather)
     except Exception:
-        st.error('We couldn’t complete this estimate. Please choose a different route or time.')
+        st.error('We could not estimate this verified flight. Please select another flight.')
         st.session_state.pop('result',None)
 
 if 'result' in st.session_state:
@@ -197,7 +252,7 @@ if 'result' in st.session_state:
             middle_title='Chance of 15+ min arrival delay'
             middle_value=f'{pct}%'
             middle_note=escape(risk_line)
-            result_note='Pickup time is a planning estimate, not a live arrival update. Check the airline’s latest arrival time before leaving.'
+            result_note='Approximate pickup time; the arrival model has had around 29 minutes average error in historical testing. Check the airline before leaving.'
         else:
             lead_title='Be at the departure airport by'
             lead_value=escape(plan['airport_arrival_time'])
@@ -210,8 +265,7 @@ if 'result' in st.session_state:
             middle_note=escape(risk_line)
             result_note='Delay percentage refers to arrival, not departure. The airport arrival time is travel guidance; check your airline’s latest schedule.'
 
-        if travel_date < date(2025,1,1) or travel_date > date(2026,8,31):
-            result_note += ' Forecast confidence is lower for dates far outside the observed period.'
+        # Extrapolation messaging is kept in the documentation, not the primary travel card.
 
         st.markdown(f'''<div class="results" id="results">
           <div class="eyebrow">{'Your pickup plan' if journey=='Pick someone up' else 'Your airport plan'}</div>
@@ -260,4 +314,4 @@ if 'result' in st.session_state:
 
 
 st.markdown('''<div class="footerline"><span>FlightRisk © 2026 · Know before you go.</span>
-<span>Historical US domestic flight data · No live status or verified flight schedule</span></div>''',unsafe_allow_html=True)
+<span>Scheduled flight data from named providers · Historical delay model · Not live tracking</span></div>''',unsafe_allow_html=True)
